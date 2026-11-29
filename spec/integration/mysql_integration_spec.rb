@@ -108,15 +108,41 @@ if ENV['MYSQL_INTEGRATION'] == '1'
 
     it 'discards connections left in an open raw transaction when driver reports transaction state' do
       before_discards = SchemaShard.metrics[:global][:connection_discards_total]
+      can_detect = false
 
       SchemaShard.with('tenant_acme') do
-        ActiveRecord::Base.connection.raw_connection.query('BEGIN')
+        conn = ActiveRecord::Base.connection
+        raw  = conn.raw_connection
+        # Detect actual live capability rather than assuming per-driver support:
+        # mysql2 0.5.x exposes no SERVER_STATUS_IN_TRANS accessor, so only MariaDB
+        # (@@in_transaction) or trilogy >= 2.12 (Result#in_transaction?) can see a raw BEGIN.
+        can_detect = raw.respond_to?(:server_status) || raw.respond_to?(:in_transaction?) ||
+                     (defined?(Trilogy::Result) && Trilogy::Result.method_defined?(:in_transaction?)) ||
+                     (conn.respond_to?(:mariadb?) && conn.mariadb?)
+        raw.query('BEGIN')
       end
 
-      can_detect = (defined?(Trilogy::Result) && Trilogy::Result.method_defined?(:in_transaction?)) ||
-                   mysql_adapter == 'mysql2'
       expect(SchemaShard.metrics[:global][:connection_discards_total]).to eq(before_discards + 1) if can_detect
       expect(SchemaShard.with('tenant_globex') { item_model.pluck(:name) }).to eq(['globex_row'])
+    end
+
+    it 'runs nested .on_shard / :optional .with(nil) on the default database, never the enclosing tenant' do
+      observed = []
+
+      SchemaShard.with('tenant_acme') do
+        observed << item_model.pluck(:name)
+        observed << SchemaShard.on_shard('mysql_shard') { item_model.pluck(:name) }
+        observed << item_model.pluck(:name)
+      end
+
+      SchemaShard.configuration.tenant_mode = :optional
+      SchemaShard.with('tenant_acme', read_only: false) do
+        observed << SchemaShard.with(nil, read_only: false) { item_model.pluck(:name) }
+        observed << item_model.pluck(:name)
+      end
+
+      expect(observed).to eq([['acme_row'], ['default_row'], ['acme_row'], ['default_row'], ['acme_row']])
+      expect(SchemaShard.on_shard('mysql_shard') { item_model.pluck(:name) }).to eq(['default_row'])
     end
   end
 end

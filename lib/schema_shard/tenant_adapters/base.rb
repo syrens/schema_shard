@@ -2,12 +2,24 @@
 
 module SchemaShard
   module TenantAdapters
-    def self.resolve(configuration)
+    # Resolves the tenant adapter for the given configuration.
+    #
+    # In +:auto+ mode, the ros-apartment adapter is only selected when +::Apartment::Tenant+
+    # is loaded AND the shard engine is PostgreSQL (or the engine is unknown, i.e. +db_adapter+
+    # is omitted). Every other engine (MySQL/Trilogy, SQLite3, generic) uses {Native}, so a
+    # PostgreSQL-configured Apartment never drives switching on a heterogeneous shard.
+    #
+    # @param configuration [SchemaShard::Configuration]
+    # @param db_adapter [SchemaShard::DatabaseAdapters::Base, nil] the shard's database adapter;
+    #   when +nil+, +:auto+ keeps the legacy engine-agnostic behavior.
+    # @return [SchemaShard::TenantAdapters::Base] a tenant adapter instance (or the custom
+    #   adapter object assigned to +configuration.tenant_adapter+).
+    def self.resolve(configuration, db_adapter: nil)
       return None.new(configuration) if configuration.tenant_mode == :none
 
       case configuration.tenant_adapter
       when :auto
-        if defined?(::Apartment::Tenant)
+        if defined?(::Apartment::Tenant) && apartment_compatible?(db_adapter)
           Apartment.new(configuration)
         else
           Native.new(configuration)
@@ -21,6 +33,11 @@ module SchemaShard
       else
         configuration.tenant_adapter
       end
+    end
+
+    # @api private
+    def self.apartment_compatible?(db_adapter)
+      db_adapter.nil? || db_adapter.is_a?(DatabaseAdapters::Postgresql)
     end
 
     class Base

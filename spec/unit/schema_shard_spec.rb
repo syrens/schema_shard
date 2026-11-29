@@ -171,6 +171,71 @@ RSpec.describe SchemaShard do
       expect(SchemaShard::TenantAdapters.resolve(described_class.configuration))
         .to be_a(SchemaShard::TenantAdapters::Apartment)
     end
+
+    it 'only selects Apartment for PostgreSQL shards when the engine is known' do
+      described_class.configuration.tenant_adapter = :auto
+      stub_const('::Apartment::Tenant', Module.new)
+      adapters = SchemaShard::DatabaseAdapters
+
+      {
+        adapters::Postgresql.instance => SchemaShard::TenantAdapters::Apartment,
+        adapters::Mysql.instance => SchemaShard::TenantAdapters::Native,
+        adapters::Sqlite.instance => SchemaShard::TenantAdapters::Native,
+        adapters::Generic.instance => SchemaShard::TenantAdapters::Native
+      }.each do |db_adapter, expected|
+        expect(SchemaShard::TenantAdapters.resolve(described_class.configuration, db_adapter: db_adapter))
+          .to be_a(expected)
+      end
+    end
+
+    it 'keeps fail-closed guards on SQLite / generic shards under :auto with Apartment loaded' do
+      described_class.configuration.tenant_adapter = :auto
+      apartment_tenant = Module.new do
+        def self.switch(*) = raise('Apartment must not be invoked for non-PostgreSQL shards')
+      end
+      stub_const('::Apartment::Tenant', apartment_tenant)
+      described_class.configuration.shards = {
+        'test' => {
+          'shared_sqlite' => { 'adapter' => 'sqlite3', 'database' => ':memory:' },
+          'generic' => { 'adapter' => 'oracle_enhanced', 'host' => 'db', 'database' => 'app' }
+        }
+      }
+
+      %w[shared_sqlite generic].each do |shard|
+        expect { described_class.with('tenant_a', shard_key: shard) { :never } }
+          .to raise_error(SchemaShard::ConfigurationError)
+      end
+    end
+  end
+
+  describe 'TenantAdapters::Apartment' do
+    subject(:adapter) { SchemaShard::TenantAdapters::Apartment.new(SchemaShard.configuration) }
+
+    before do
+      stub_const('::Apartment', Module.new { def self.default_schema = 'public' })
+      stub_const('::Apartment::Tenant', Module.new)
+    end
+
+    it 'honors Apartment.default_schema only for PostgreSQL shards' do
+      mysql_cfg = { 'adapter' => 'trilogy', 'database' => 'app_production' }
+      pg_cfg    = { 'adapter' => 'postgresql', 'database' => 'app_production' }
+
+      expect(adapter.default_namespace(pg_cfg, db_adapter: SchemaShard::DatabaseAdapters::Postgresql.instance))
+        .to eq('public')
+      expect(adapter.default_namespace(mysql_cfg, db_adapter: SchemaShard::DatabaseAdapters::Mysql.instance))
+        .to eq('app_production')
+      expect(adapter.default_namespace).to eq('public')
+    end
+
+    it 'routes non-namespace engines through the database adapter guards even when explicitly selected' do
+      shared_cfg = { 'adapter' => 'sqlite3', 'database' => 'db/shared.sqlite3' }
+      tenant_cfg = { 'adapter' => 'sqlite3', 'database' => 'db/%{tenant}.sqlite3' }
+      sqlite     = SchemaShard::DatabaseAdapters::Sqlite.instance
+
+      expect { adapter.switch('t1', conn: nil, db_adapter: sqlite, shard_config: shared_cfg) { :never } }
+        .to raise_error(SchemaShard::ConfigurationError)
+      expect(adapter.switch('t1', conn: nil, db_adapter: sqlite, shard_config: tenant_cfg) { :ran }).to eq(:ran)
+    end
   end
 
   describe 'nested execution, query cache hygiene, and fail-closed sanitization' do
@@ -225,6 +290,63 @@ RSpec.describe SchemaShard do
 
       expect(observed_dirty).to be(true)
     end
+
+    it 'switches to the default namespace for .on_shard nested inside .with(tenant) and restores afterwards' do
+      observed = []
+
+      described_class.with('tenant_a', shard_key: 'shard01') do
+        observed << fake_conn.schema_search_path
+        described_class.on_shard('shard01') do
+          observed << [fake_conn.schema_search_path, described_class.current_tenant]
+        end
+        observed << fake_conn.schema_search_path
+      end
+
+      expect(observed).to eq(['"tenant_a"', ['"public"', nil], '"tenant_a"'])
+      expect(fake_conn.schema_search_path).to eq('"public"')
+    end
+
+    it 'switches to the default namespace for :optional .with(nil) nested inside .with(tenant)' do
+      described_class.configuration.tenant_mode = :optional
+      inner_path = nil
+
+      described_class.with('tenant_a', shard_key: 'shard01') do
+        described_class.with(nil, shard_key: 'shard01') { inner_path = fake_conn.schema_search_path }
+        expect(fake_conn.schema_search_path).to eq('"tenant_a"')
+      end
+
+      expect(inner_path).to eq('"public"')
+    end
+
+    it 'keeps the default namespace across A -> B -> A when the inner A block is .on_shard' do
+      inner_path = nil
+
+      described_class.with('tenant_a', shard_key: 'shard01') do
+        described_class.with('tenant_b', shard_key: 'shard02') do
+          described_class.on_shard('shard01') { inner_path = fake_conn.schema_search_path }
+        end
+      end
+
+      expect(inner_path).to eq('"public"')
+    end
+
+    it 'fails closed when the default namespace cannot be determined for a nested tenant-less block' do
+      allow_any_instance_of(SchemaShard::TenantAdapters::Native).to receive(:default_namespace).and_return(nil)
+
+      expect do
+        described_class.with('tenant_a', shard_key: 'shard01', allow_public: true) do
+          described_class.on_shard('shard01') { :never }
+        end
+      end.to raise_error(SchemaShard::ConfigurationError, /default namespace/)
+    end
+
+    it 'does not re-switch a nested .on_shard inside .on_shard' do
+      expect(fake_conn).not_to receive(:schema_search_path=)
+
+      described_class.on_shard('shard01') do
+        described_class.on_shard('shard01', read_only: true) { :ok }
+      end
+    end
   end
 
   describe 'read-only enforcement' do
@@ -255,6 +377,20 @@ RSpec.describe SchemaShard do
           described_class.with('tenant_a', read_only: false) { :never }
         end
       end.to raise_error(SchemaShard::ConfigurationError)
+    end
+
+    it 'rejects a writable escalation before acquiring (or creating) a writable pool' do
+      registry = described_class.pool_registry
+
+      described_class.with('tenant_a', read_only: true) do
+        expect(registry).not_to receive(:acquire)
+        expect do
+          described_class.with('tenant_a', read_only: false) { :never }
+        end.to raise_error(SchemaShard::ConfigurationError)
+        expect do
+          described_class.on_shard('shard02', read_only: false) { :never }
+        end.to raise_error(SchemaShard::ConfigurationError)
+      end
     end
   end
 

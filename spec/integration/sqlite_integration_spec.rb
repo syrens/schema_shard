@@ -71,12 +71,18 @@ RSpec.describe 'SQLite3 live integration' do
     expect(item_model.pluck(:name)).to eq(['primary_item'])
   end
 
-  it 'prevents writes on a read-only SQLite shard and allows writes when read_only: false' do
+  it 'prevents writes on a read-only SQLite shard (Ruby + PRAGMA query_only = ON) and allows writes when read_only: false' do
     expect do
       SchemaShard.on_shard('shard01', read_only: true) do
         item_model.create!(name: 'blocked')
       end
     end.to raise_error(ActiveRecord::ReadOnlyError)
+
+    expect do
+      SchemaShard.on_shard('shard01', read_only: true) do
+        ActiveRecord::Base.connection.raw_connection.execute("INSERT INTO items (name) VALUES ('bypass')")
+      end
+    end.to raise_error(SQLite3::ReadOnlyException)
 
     SchemaShard.on_shard('shard01', read_only: false) do
       item_model.create!(name: 'written_to_shard')
@@ -119,15 +125,18 @@ RSpec.describe 'SQLite3 live integration' do
     expect(SchemaShard.total_active_connections).to eq(0)
   end
 
-  it 'supports url:-configured SQLite shards end-to-end' do
+  it 'supports url:-configured SQLite shards (including %{tenant} URL templates) end-to-end' do
     SchemaShard.configuration.shards = {
       'test' => {
-        'url_shard' => { 'url' => "sqlite3://#{shard_db}" }
+        'url_shard' => { 'url' => "sqlite3://#{shard_db}" },
+        'url_tenants' => { 'url' => "sqlite3://#{tmpdir}/tenant_%{tenant}.sqlite3" }
       }
     }
     SchemaShard.reload_config!
 
     expect(SchemaShard.on_shard('url_shard') { item_model.pluck(:name) }).to eq(['shard01_item'])
+    expect(SchemaShard.with('acme', shard_key: 'url_tenants') { item_model.pluck(:name) }).to eq(['acme_item'])
+    expect(SchemaShard.with('globex', shard_key: 'url_tenants') { item_model.pluck(:name) }).to eq(['globex_item'])
   end
 
   it 'does NOT hijack a real ActiveRecord connects_to abstract class and its concrete subclass' do

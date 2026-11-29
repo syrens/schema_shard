@@ -45,7 +45,7 @@ SchemaShard.configure do |config|
   config.config_root_key    = nil        # optional top-level YAML key if your file nests shards under a key
   config.default_shard      = 'shard01'
 
-  # :auto (Apartment if loaded, else :native), :apartment, :native, :none, or custom adapter
+  # :auto (Apartment on PostgreSQL if loaded, else :native), :apartment, :native, :none, or custom adapter
   config.tenant_adapter     = :auto
 
   # :strict (fail-closed), :optional (fallback to default), or :none (shard-only)
@@ -86,11 +86,14 @@ production:
 
 - **Read-Only Defense in Depth**: `read_only: true` applies both `ActiveRecord::Base.while_preventing_writes` (which prevents writes thread-wide for the duration of the block, including `excluded_models`) and DB-level session read-only flags. In production, always back read replicas with a **read-only database role/user** as well.
 - **Open Transactions & Nested Switches**: Nested different-tenant switches inside an open database transaction are rejected fail-closed (`SchemaShard::TaintedConnectionError`), and the tainted pool frame blocks any further queries even if the error is rescued.
-- **MySQL 8 / Trilogy**: `trilogy >= 2.12.0` is recommended for live `Trilogy::Result#in_transaction?` protocol inspection on MySQL 8; MariaDB automatically uses `@@in_transaction`.
+- **MySQL 8 (`trilogy` vs `mysql2`)**: `trilogy >= 2.12.0` is strongly recommended on MySQL 8.0 for live `Trilogy::Result#in_transaction?` protocol inspection of raw SQL `BEGIN` transactions; `mysql2` 0.5.x on MySQL 8.0 (like `trilogy < 2.12.0`) only detects ActiveRecord-managed transactions (`open_transactions > 0`). MariaDB automatically falls back to `SELECT @@in_transaction` on both drivers.
 - **Fast-Path Live Verification**: Set `config.live_verify_fast_path = true` if application code mutates `search_path` or `USE` via raw SQL outside `SchemaShard.with`. Avoid wrapping a nested `SchemaShard.with` inside an out-of-band `Apartment::Tenant.switch` call.
 - **Metrics Cardinality**: Per-shard metrics are bounded by `config.max_tracked_shards` (default `100`, bucketing overflow into `_other`). Call `SchemaShard.reset_metrics!` if you rotate dynamic shard keys.
+- **Rails 8 `Relation#load_async`**: Do not call `.load_async` inside `SchemaShard.with` or `SchemaShard.on_shard` blocks; ActiveRecord's background async executor runs on separate worker threads that do not inherit the caller's `ExecutionContext` or tenant `search_path` / `USE` session state.
+- **PostgreSQL `$user` Role Naming**: PostgreSQL's built-in `"$user, public"` `search_path` is treated as equivalent to `"public"` when `persistent_schemas` is empty; ensure your database connection role name never matches a tenant schema name.
+- **`ros-apartment` Persistent Schemas**: When using `ros-apartment`, configure persistent schemas via `Apartment.persistent_schemas` and leave `SchemaShard.configuration.persistent_schemas` empty (or identical) so fast-path namespace checks match `Apartment::Tenant.switch`.
 - **Fiber Concurrency (Falcon / Async)**: Set `config.active_support.isolation_level = :fiber` in Rails 8 so `ActiveSupport::IsolatedExecutionState` isolates shard context per Fiber.
-- **Standalone / Non-Rails Apps**: Call `SchemaShard.install!` once at boot to prepend `SchemaShard::ConnectionPatch` onto `ActiveRecord::Base`.
+- **Standalone / Non-Rails Apps**: Call `SchemaShard.install!` once at boot to prepend `SchemaShard::ConnectionPatch` onto `ActiveRecord::Base`, and call `SchemaShard.install_fork_hook!` if your process forks (in Rails, the Railtie installs both automatically).
 
 ## Usage
 
@@ -138,7 +141,7 @@ Sidekiq.configure_server do |config|
 end
 ```
 
-Fork safety is enabled automatically on Ruby 3.1+ via `Process._fork`, or you can call `SchemaShard.discard_pools_after_fork!` explicitly in `config/puma.rb`:
+In Rails apps, fork safety is enabled automatically on Ruby 3.1+ via `Process._fork` (when `config.auto_fork_safety = true`). Standalone / non-Rails apps can call `SchemaShard.install_fork_hook!` at boot, or you can call `SchemaShard.discard_pools_after_fork!` explicitly in `config/puma.rb`:
 
 ```ruby
 on_worker_boot do

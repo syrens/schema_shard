@@ -57,6 +57,13 @@ module SchemaShard
       configuration
     end
 
+    # Prepends {SchemaShard::ConnectionPatch} onto +ActiveRecord::Base+ so model queries are
+    # routed to the active shard connection. Idempotent. Called automatically by the Railtie.
+    #
+    # NOTE: this does NOT install the +Process._fork+ hook; non-Rails apps should also call
+    # {.install_fork_hook!} (or {.discard_pools_after_fork!} in their fork callbacks).
+    #
+    # @return [void]
     def install!
       require 'active_record' unless defined?(ActiveRecord::Base)
       return if ActiveRecord::Base.singleton_class.ancestors.include?(ConnectionPatch)
@@ -64,6 +71,11 @@ module SchemaShard
       ActiveRecord::Base.singleton_class.prepend(ConnectionPatch)
     end
 
+    # Hooks +Process._fork+ (Ruby 3.1+) so forked children automatically discard inherited
+    # shard pools via {.discard_pools_after_fork!}. Idempotent; a no-op on Rubies without
+    # +Process._fork+. The Railtie calls this when +config.auto_fork_safety+ is true.
+    #
+    # @return [void]
     def install_fork_hook!
       return if @fork_hook_installed
       return unless Process.respond_to?(:_fork)
@@ -72,13 +84,27 @@ module SchemaShard
       @fork_hook_installed = true
     end
 
+    # Runs the block against +shard_key+, scoped to +tenant+'s namespace (PostgreSQL schema,
+    # MySQL database, or SQLite per-tenant file).
+    #
+    # @param tenant [String, Symbol, nil] tenant name; +nil+ is only accepted in +:optional+
+    #   mode (runs on the shard's default namespace) or ignored in +:none+ mode.
+    # @param shard_key [String, Symbol, nil] defaults to +configuration.default_shard+.
+    # @param allow_public [Boolean] permit the shard's default namespace as +tenant+.
+    # @param read_only [Boolean] enforce Ruby- and DB-level read-only protection.
+    # @yield the shard/tenant-scoped block
+    # @return [Object] the block's return value
+    # @raise [ArgumentError] when no block or shard key is given
+    # @raise [SchemaShard::InvalidTenantError] when the tenant name is invalid or forbidden
+    # @raise [SchemaShard::ConfigurationError] when opening a writable block inside a
+    #   read-only block, or when the shard cannot isolate the requested tenant
     def with(tenant = nil, shard_key: nil, allow_public: false, read_only: true, &)
       raise ArgumentError, 'Block is required' unless block_given?
 
       normalized_shard = resolve_shard_key!(shard_key)
       shard_config     = config_loader.fetch!(normalized_shard)
       db_adapter       = DatabaseAdapters.for(shard_config['adapter'] || shard_config[:adapter])
-      tenant_adapter   = TenantAdapters.resolve(configuration)
+      tenant_adapter   = TenantAdapters.resolve(configuration, db_adapter: db_adapter)
 
       normalized_tenant = resolve_tenant!(
         tenant,
@@ -99,6 +125,17 @@ module SchemaShard
       )
     end
 
+    # Runs the block against +shard_key+ on the shard's default namespace, without tenant
+    # selection, regardless of +tenant_mode+. When nested inside a tenant-scoped block on the
+    # same shard connection, the connection is temporarily switched to the default namespace
+    # and restored to the enclosing tenant afterwards.
+    #
+    # @param shard_key [String, Symbol, nil] defaults to +configuration.default_shard+.
+    # @param read_only [Boolean] enforce Ruby- and DB-level read-only protection.
+    # @yield the shard-scoped block
+    # @return [Object] the block's return value
+    # @raise [ArgumentError] when no block or shard key is given
+    # @raise [SchemaShard::ConfigurationError] when opening a writable block inside a read-only block
     def on_shard(shard_key = nil, read_only: true, &)
       raise ArgumentError, 'Block is required' unless block_given?
 
@@ -118,13 +155,20 @@ module SchemaShard
       )
     end
 
+    # Runs the block on the shard's default namespace as an explicit tenant (equivalent to
+    # +with(default_namespace, allow_public: true)+).
+    #
+    # @param shard_key [String, Symbol, nil] defaults to +configuration.default_shard+.
+    # @param read_only [Boolean] enforce Ruby- and DB-level read-only protection.
+    # @yield the block
+    # @return [Object] the block's return value
     def with_public(shard_key: nil, read_only: true, &)
       raise ArgumentError, 'Block is required' unless block_given?
 
       normalized_shard = resolve_shard_key!(shard_key)
       shard_config     = config_loader.fetch!(normalized_shard)
       db_adapter       = DatabaseAdapters.for(shard_config['adapter'] || shard_config[:adapter])
-      tenant_adapter   = TenantAdapters.resolve(configuration)
+      tenant_adapter   = TenantAdapters.resolve(configuration, db_adapter: db_adapter)
       default_ns       = tenant_adapter.default_namespace(shard_config, db_adapter: db_adapter)
 
       with(default_ns, shard_key: normalized_shard, allow_public: true, read_only: read_only, &)
@@ -206,6 +250,7 @@ module SchemaShard
       end
 
       metrics_store.track_switch(shard_key)
+      reject_write_escalation!(read_only)
       entry = nil
 
       begin
@@ -267,11 +312,19 @@ module SchemaShard
         ExecutionContext.read_only? == read_only
     end
 
+    # Reject before acquiring a pool so a refused escalation never creates (or evicts for)
+    # a writable connection pool.
+    def reject_write_escalation!(read_only)
+      return unless !read_only && ExecutionContext.read_only? == true
+
+      raise ConfigurationError, 'Cannot open a writable shard block (read_only: false) inside a read-only block'
+    end
+
     def with_read_only_guard(read_only, &)
       if read_only && ActiveRecord::Base.respond_to?(:while_preventing_writes)
         ActiveRecord::Base.while_preventing_writes(&)
       elsif !read_only && ExecutionContext.read_only? == true
-        raise ConfigurationError, 'Cannot open a writable shard block (read_only: false) inside a read-only block'
+        reject_write_escalation!(read_only)
       else
         yield
       end
@@ -317,6 +370,8 @@ module SchemaShard
     def run_on_connection(pool, conn, scope, enclosing:, reentrant:, &block)
       block_raised    = false
       tenant_switched = !scope[:tenant].nil? && scope[:tenant_adapter].switches_tenant?
+      default_reset   = tenant_switched ? nil : nested_default_reset(scope, enclosing)
+      tenant_switched ||= !default_reset.nil?
       ExecutionContext.mark_pool_frames_dirty(pool) if reentrant && tenant_switched
       frame = ExecutionContext.push_pool_frame(pool, tenant: scope[:tenant], tenant_switched: tenant_switched)
 
@@ -324,13 +379,7 @@ module SchemaShard
         scope[:db_adapter].prepare_connection(conn, read_only: scope[:read_only])
         ExecutionContext.with_connection(conn, pool) do
           sanitizer.clear_query_cache!(pool, conn)
-          if tenant_switched
-            scope[:tenant_adapter].switch(
-              scope[:tenant], conn: conn, db_adapter: scope[:db_adapter], shard_config: scope[:shard_config], &block
-            )
-          else
-            yield
-          end
+          run_scoped_block(conn, scope, tenant_switched: tenant_switched, default_reset: default_reset, &block)
         end
       rescue Exception # rubocop:disable Lint/RescueException
         block_raised = true
@@ -347,6 +396,42 @@ module SchemaShard
           pool.release_connection if !reentrant && pool.respond_to?(:release_connection)
         end
       end
+    end
+
+    def run_scoped_block(conn, scope, tenant_switched:, default_reset:, &)
+      if default_reset
+        scope[:db_adapter].switch_namespace(
+          conn, default_reset[:namespace],
+          persistent_schemas: default_reset[:persistent_schemas], shard_config: scope[:shard_config], &
+        )
+      elsif tenant_switched
+        scope[:tenant_adapter].switch(
+          scope[:tenant], conn: conn, db_adapter: scope[:db_adapter], shard_config: scope[:shard_config], &
+        )
+      else
+        yield
+      end
+    end
+
+    # A tenant-less block (+on_shard+, or +with(nil)+ in :optional mode) that re-enters a
+    # connection an enclosing block pinned to a tenant namespace must NOT inherit that
+    # tenant's search_path / database. Returns the shard default namespace to switch to
+    # (fail closed if it cannot be determined), or nil when no reset is needed.
+    def nested_default_reset(scope, enclosing)
+      return nil unless scope[:tenant].nil? && enclosing && !enclosing[:tenant].nil?
+
+      db_adapter = scope[:db_adapter]
+      return nil unless db_adapter.supports_namespaces?
+
+      adapter   = TenantAdapters.resolve(configuration, db_adapter: db_adapter)
+      namespace = adapter.default_namespace(scope[:shard_config], db_adapter: db_adapter)
+      if namespace.nil? || namespace.to_s.strip.empty?
+        raise ConfigurationError,
+              "Cannot determine default namespace for shard '#{scope[:shard_key]}' while nested inside " \
+              "tenant '#{enclosing[:tenant]}'; refusing to run on the enclosing tenant's namespace"
+      end
+
+      { namespace: namespace.to_s, persistent_schemas: adapter.persistent_schemas }
     end
 
     def cleanup_after_connection(pool, conn, scope, enclosing:, reentrant:, tenant_switched:, block_raised:)

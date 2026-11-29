@@ -67,14 +67,47 @@ RSpec.describe 'SchemaShard sanitizer, QueryLogger, executor, and stateful Apart
     end
   end
 
-  describe 'ExecutionContext depth guard for Rails executor.to_complete' do
-    it 'preserves active shard context during nested ActiveSupport::Executor.wrap and clears leaked state outside' do
+  describe 'SchemaShard::Railtie initializers' do
+    before do
+      require 'rails/railtie'
+      require 'schema_shard/railtie'
+    end
+
+    def railtie_initializer(name)
+      SchemaShard::Railtie.initializers.find { |init| init.name == name }.bind(SchemaShard::Railtie.instance)
+    end
+
+    it 'installs ConnectionPatch via schema_shard.active_record initializer' do
+      allow(ActiveSupport).to receive(:on_load).with(:active_record).and_yield
+      expect(SchemaShard).to receive(:install!).once
+
+      railtie_initializer('schema_shard.active_record').run(Object.new)
+    end
+
+    it 'respects auto_fork_safety = false and log_shard_queries = true in schema_shard.after_initialize' do
+      allow(SchemaShard::Railtie.config).to receive(:after_initialize).and_yield
+
+      SchemaShard.configuration.auto_fork_safety  = false
+      SchemaShard.configuration.log_shard_queries = true
+      expect(SchemaShard).not_to receive(:install_fork_hook!)
+      expect(SchemaShard::QueryLogger).to receive(:install!).once
+      railtie_initializer('schema_shard.after_initialize').run(Object.new)
+    end
+
+    it 'installs fork hook by default when auto_fork_safety = true in schema_shard.after_initialize' do
+      allow(SchemaShard::Railtie.config).to receive(:after_initialize).and_yield
+
+      SchemaShard.configuration.auto_fork_safety  = true
+      SchemaShard.configuration.log_shard_queries = false
+      expect(SchemaShard).to receive(:install_fork_hook!).once
+      expect(SchemaShard::QueryLogger).not_to receive(:install!)
+      railtie_initializer('schema_shard.after_initialize').run(Object.new)
+    end
+
+    it 'preserves active shard context during nested Executor.wrap and clears leaked state via schema_shard.executor' do
       executor = Class.new(ActiveSupport::Executor)
-      executor.to_complete do
-        if !SchemaShard::ExecutionContext.in_active_block? && SchemaShard.current_shard_label
-          SchemaShard.clear_thread_locals!
-        end
-      end
+      app      = Struct.new(:executor).new(executor)
+      railtie_initializer('schema_shard.executor').run(app)
 
       SchemaShard::ExecutionContext.with_context(shard_key: 's1', config: {}, tenant: 't1', read_only: true) do
         executor.wrap { expect(SchemaShard.current_shard_label).to eq('s1') }
@@ -85,17 +118,6 @@ RSpec.describe 'SchemaShard sanitizer, QueryLogger, executor, and stateful Apart
       ActiveSupport::IsolatedExecutionState[SchemaShard::ExecutionContext::LABEL_KEY] = 'leaked_shard'
       executor.wrap { expect(SchemaShard.current_shard_label).to eq('leaked_shard') }
       expect(SchemaShard.current_shard_label).to be_nil
-    end
-
-    it 'respects config.auto_fork_safety = false and config.log_shard_queries = true on boot' do
-      SchemaShard.configuration.auto_fork_safety  = false
-      SchemaShard.configuration.log_shard_queries = true
-
-      expect(SchemaShard).not_to receive(:install_fork_hook!)
-      expect(SchemaShard::QueryLogger).to receive(:install!).once
-
-      SchemaShard::QueryLogger.install! if SchemaShard.configuration.log_shard_queries
-      SchemaShard.install_fork_hook! if SchemaShard.configuration.auto_fork_safety
     end
   end
 
