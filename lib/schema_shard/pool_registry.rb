@@ -40,6 +40,7 @@ module SchemaShard
     end
 
     def acquire(config, shard_key, db_adapter:, read_only: true, tenant: nil)
+      ensure_active_record_loaded!
       resolved_config = db_adapter.resolve_shard_config(config, tenant: tenant)
       per_tenant      = db_adapter.per_tenant_pool?(config)
       pool_key        = resolve_pool_key(resolved_config, shard_key,
@@ -190,7 +191,8 @@ module SchemaShard
     end
 
     def build_connection_pool(config, pool_key, db_adapter:, read_only: true)
-      merged = merge_pool_options(config, db_adapter: db_adapter, read_only: read_only)
+      ar_base = ensure_active_record_loaded!
+      merged  = merge_pool_options(config, db_adapter: db_adapter, read_only: read_only)
 
       db_config = ActiveRecord::DatabaseConfigurations::HashConfig.new(
         @configuration.effective_env,
@@ -199,7 +201,7 @@ module SchemaShard
       )
 
       pool_config = ActiveRecord::ConnectionAdapters::PoolConfig.new(
-        ActiveRecord::Base,
+        ar_base,
         db_config,
         read_only ? :reading : :writing,
         pool_key.to_sym
@@ -209,6 +211,13 @@ module SchemaShard
     end
 
     private
+
+    def ensure_active_record_loaded!
+      return @ar_base if @ar_base
+
+      require 'active_record' unless defined?(ActiveRecord::DatabaseConfigurations::HashConfig)
+      @ar_base = ActiveRecord::Base
+    end
 
     def merge_pool_options(config, db_adapter:, read_only:)
       str_config = resolve_url_options(stringify_keys(config))

@@ -141,6 +141,28 @@ RSpec.describe 'SchemaShard sanitizer, QueryLogger, executor, and stateful Apart
       executor.wrap { expect(SchemaShard.current_shard_label).to eq('leaked_shard') }
       expect(SchemaShard.current_shard_label).to be_nil
     end
+
+    it 'loads ActiveRecord outside PoolRegistry @mutex on cold lazy-loaded Rails boots (no on_load deadlock)' do
+      script = <<~RUBY
+        require 'rails'
+        require 'active_record/railtie'
+        require 'schema_shard'
+        hook_info = nil
+        ActiveSupport.on_load(:active_record) do
+          # pool_usage_info locks PoolRegistry @mutex; must not deadlock during first on_shard
+          hook_info = SchemaShard.pool_usage_info
+        end
+        SchemaShard.configure do |c|
+          c.env = 'test'
+          c.shards = { 'test' => { 's1' => { 'adapter' => 'sqlite3', 'database' => ':memory:' } } }
+        end
+        val = SchemaShard.on_shard('s1') { SchemaShard.active_connection.select_value('SELECT 42') }
+        exit(val.to_i == 42 && hook_info.is_a?(Hash) ? 0 : 1)
+      RUBY
+      lib_dir = File.expand_path('../../lib', __dir__)
+      ok = system(RbConfig.ruby, '-I', lib_dir, '-e', script)
+      expect(ok).to be(true)
+    end
   end
 
   describe 'cached_excluded_models_set in-place mutation and tenant_mode toggle' do

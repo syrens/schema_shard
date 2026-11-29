@@ -545,4 +545,51 @@ RSpec.describe SchemaShard do
       expect(fake_conn.schema_search_path).to eq('"public", "postgis"')
     end
   end
+
+  describe 'custom DatabaseAdapters::Base registration end-to-end' do
+    it 'exercises custom validate_config!, switch_namespace, and non_idle_transaction? hooks via SchemaShard.with' do
+      events = []
+      idle   = true
+
+      custom_adapter = Class.new(SchemaShard::DatabaseAdapters::Base) do
+        define_method(:supports_namespaces?) { true }
+        define_method(:default_adapter_name) { 'custom_db_spec' }
+        define_method(:validate_config!) do |shard_key, cfg|
+          raise ArgumentError, "missing cluster for #{shard_key}" unless cfg['cluster']
+
+          events << [:validated, shard_key, cfg['cluster']]
+        end
+        define_method(:switch_namespace) do |_conn, tenant, **, &blk|
+          events << [:switched, tenant]
+          blk.call
+        ensure
+          events << [:restored, tenant]
+        end
+        define_method(:verify_and_reset_default_namespace!) do |_conn, default_namespace:, **|
+          events << [:reset_default, default_namespace]
+        end
+        define_method(:non_idle_transaction?) { |_conn| !idle }
+      end.new
+
+      SchemaShard::DatabaseAdapters.register('custom_db_spec', custom_adapter)
+      described_class.configuration.shards = {
+        'test' => {
+          'custom_shard' => { 'adapter' => 'custom_db_spec', 'cluster' => 'c1', 'database' => 'main_ns' }
+        }
+      }
+
+      result = described_class.with('tenant_acme', shard_key: 'custom_shard') { :custom_ok }
+      expect(result).to eq(:custom_ok)
+      expect(events).to eq([
+                             [:validated, 'custom_shard', 'c1'],
+                             [:switched, 'tenant_acme'],
+                             [:restored, 'tenant_acme'],
+                             [:reset_default, 'public']
+                           ])
+
+      idle = false
+      expect(fake_pool).to receive(:remove).with(fake_conn)
+      described_class.with('tenant_acme', shard_key: 'custom_shard') { :tainted_run }
+    end
+  end
 end
