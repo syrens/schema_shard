@@ -190,7 +190,9 @@ module SchemaShard
     end
 
     def build_connection_pool(config, pool_key, db_adapter:, read_only: true)
-      merged = merge_pool_options(config, db_adapter: db_adapter, read_only: read_only)
+      require 'active_record' unless defined?(ActiveRecord::DatabaseConfigurations::HashConfig)
+      ar_base = ActiveRecord::Base
+      merged  = merge_pool_options(config, db_adapter: db_adapter, read_only: read_only)
 
       db_config = ActiveRecord::DatabaseConfigurations::HashConfig.new(
         @configuration.effective_env,
@@ -199,7 +201,7 @@ module SchemaShard
       )
 
       pool_config = ActiveRecord::ConnectionAdapters::PoolConfig.new(
-        ActiveRecord::Base,
+        ar_base,
         db_config,
         read_only ? :reading : :writing,
         pool_key.to_sym
