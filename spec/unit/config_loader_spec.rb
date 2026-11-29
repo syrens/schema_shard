@@ -61,4 +61,58 @@ RSpec.describe SchemaShard::ConfigLoader do
     expect(cfg['adapter']).to eq('sqlite3')
     expect(cfg['url']).to eq('sqlite3:///storage/%{tenant}.sqlite3')
   end
+
+  describe 'negative paths' do
+    it 'raises ArgumentError when shards.yml does not exist' do
+      configuration.config_path = '/nonexistent/path/shards.yml'
+      expect { loader.fetch!('shard01') }.to raise_error(ArgumentError, /shards\.yml not found/)
+    end
+
+    it 'raises ArgumentError when shards.yml has failing ERB' do
+      Tempfile.create(['bad_erb', '.yml']) do |f|
+        f.write("test:\n  shard01:\n    host: <%= raise 'erb_boom' %>\n")
+        f.flush
+
+        configuration.config_path = f.path
+        expect { loader.fetch!('shard01') }.to raise_error(ArgumentError, /shards\.yml ERB evaluation failed.*erb_boom/)
+      end
+    end
+
+    it 'raises ArgumentError when shards.yml contains malformed YAML' do
+      Tempfile.create(['bad_yaml', '.yml']) do |f|
+        f.write("test:\n  shard01: [\n")
+        f.flush
+
+        configuration.config_path = f.path
+        expect { loader.fetch!('shard01') }.to raise_error(ArgumentError, /shards\.yml is malformed/)
+      end
+    end
+
+    it 'raises ArgumentError when shards.yml does not parse to a Hash or misses config_root_key' do
+      Tempfile.create(['scalar_yaml', '.yml']) do |f|
+        f.write("- item1\n- item2\n")
+        f.flush
+
+        configuration.config_path = f.path
+        expect { loader.fetch!('shard01') }.to raise_error(ArgumentError, /must parse to a YAML mapping/)
+      end
+
+      configuration.shards          = { 'other_root' => {} }
+      configuration.config_root_key = 'expected_root'
+      loader.reload!
+      expect { loader.fetch!('shard01') }.to raise_error(ArgumentError, /missing required top-level 'expected_root'/)
+    end
+
+    it 'raises ArgumentError when environment key or shard key is missing' do
+      configuration.shards = {
+        'production' => {
+          'shard01' => { 'adapter' => 'sqlite3', 'database' => ':memory:' }
+        }
+      }
+      expect { loader.fetch!('shard01') }.to raise_error(ArgumentError, /Environment 'test' not found/)
+
+      configuration.env = 'production'
+      expect { loader.fetch!('missing_shard') }.to raise_error(ArgumentError, /Shard 'missing_shard' not found/)
+    end
+  end
 end

@@ -284,11 +284,17 @@ module SchemaShard
       @metrics.increment(:pools_cleanup_total, 1) if lru_removed.positive?
     end
 
-    # Skip @pool_keys_cache for per-tenant pools to avoid unbounded RAM growth.
+    # Skip @pool_keys_cache for per-tenant pools and cap its size to avoid unbounded RAM growth.
     def resolve_pool_key(config, shard_key, read_only:, per_tenant_pool:)
       return build_pool_key(config, shard_key, read_only: read_only) if per_tenant_pool
 
       cache_id = "#{@configuration.effective_env}:#{shard_key}:#{read_only ? 'ro' : 'rw'}"
+      cached   = @pool_keys_cache[cache_id]
+      return cached if cached
+      if @pool_keys_cache.size >= [@configuration.max_pools * 10, 10].max
+        return build_pool_key(config, shard_key, read_only: read_only)
+      end
+
       @pool_keys_cache.compute_if_absent(cache_id) do
         build_pool_key(config, shard_key, read_only: read_only)
       end

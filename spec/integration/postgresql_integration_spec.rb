@@ -120,6 +120,32 @@ if ENV['PG_INTEGRATION'] == '1'
       expect(SchemaShard.on_shard('pg_shard') { item_model.pluck(:name) }).to eq(['public_row'])
     end
 
+    it 'runs nested .on_shard / :optional .with(nil) on public, never the enclosing tenant schema' do
+      observed = []
+
+      SchemaShard.with('tenant_acme') do
+        observed << item_model.pluck(:name)
+        observed << SchemaShard.on_shard('pg_shard') { item_model.pluck(:name) }
+        observed << item_model.pluck(:name)
+      end
+
+      SchemaShard.with('tenant_acme', shard_key: 'pg_shard') do
+        SchemaShard.with('tenant_globex', shard_key: 'pg_shard_2') do
+          observed << SchemaShard.on_shard('pg_shard') { item_model.pluck(:name) }
+        end
+        observed << item_model.pluck(:name)
+      end
+
+      SchemaShard.configuration.tenant_mode = :optional
+      SchemaShard.with('tenant_acme', read_only: false) do
+        SchemaShard.with(nil, read_only: false) { item_model.create!(name: 'public_write') }
+        observed << item_model.pluck(:name)
+      end
+
+      expect(observed).to eq([['acme_row'], ['public_row'], ['acme_row'], ['public_row'], ['acme_row'], ['acme_row']])
+      expect(SchemaShard.on_shard('pg_shard') { item_model.pluck(:name) }).to contain_exactly('public_row', 'public_write')
+    end
+
     it 're-switches schema when search_path was changed out-of-band inside a block' do
       SchemaShard.with('tenant_acme') do
         ActiveRecord::Base.connection.schema_search_path = '"tenant_globex"'
@@ -183,6 +209,34 @@ if ENV['PG_INTEGRATION'] == '1'
       end
 
       expect(SchemaShard.metrics[:global][:connection_discards_total]).to eq(before_discards + 1)
+      expect(SchemaShard.with('tenant_globex') { item_model.pluck(:name) }).to eq(['globex_row'])
+    end
+
+    it 'propagates statement_timeout / PG::QueryCanceled and Timeout::Error unmasked while discarding tainted connections' do
+      require 'timeout'
+      before_discards = SchemaShard.metrics[:global][:connection_discards_total]
+
+      expect do
+        SchemaShard.with('tenant_acme', read_only: false) do
+          conn = ActiveRecord::Base.connection
+          conn.execute('BEGIN')
+          conn.execute("SET LOCAL statement_timeout = '50ms'")
+          conn.execute('SELECT pg_sleep(1)')
+        end
+      end.to raise_error(ActiveRecord::QueryCanceled)
+
+      expect(SchemaShard.metrics[:global][:connection_discards_total]).to eq(before_discards + 1)
+      expect(SchemaShard.with('tenant_globex') { item_model.pluck(:name) }).to eq(['globex_row'])
+
+      expect do
+        SchemaShard.with('tenant_acme') do
+          conn = ActiveRecord::Base.connection
+          conn.execute('BEGIN')
+          Timeout.timeout(0.05) { conn.execute('SELECT pg_sleep(1)') }
+        end
+      end.to raise_error(Timeout::Error)
+
+      expect(SchemaShard.metrics[:global][:connection_discards_total]).to eq(before_discards + 2)
       expect(SchemaShard.with('tenant_globex') { item_model.pluck(:name) }).to eq(['globex_row'])
     end
 

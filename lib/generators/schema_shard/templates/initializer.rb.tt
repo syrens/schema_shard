@@ -11,7 +11,7 @@ SchemaShard.configure do |config|
   config.default_shard = 'shard01'
 
   # Tenant isolation adapter:
-  #   :auto      - uses ros-apartment if loaded, otherwise native DB switching
+  #   :auto      - uses ros-apartment for PostgreSQL shards if loaded, otherwise native DB switching
   #   :apartment - forces ros-apartment
   #   :native    - zero-dependency DB switching (PG search_path, MySQL USE, SQLite file)
   #   :none      - pure shard / read-replica routing with no tenant switching

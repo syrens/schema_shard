@@ -142,4 +142,18 @@ RSpec.describe SchemaShard::PoolRegistry do
     SchemaShard.on_shard('s1') { :second }
     expect(SchemaShard.pool_count).to eq(1)
   end
+
+  it 'caps @pool_keys_cache size to max_pools * 10 under dynamic shard keys' do
+    configuration.max_pools         = 2
+    configuration.cleanup_threshold = 2
+    allow(registry).to receive(:build_connection_pool) { build_fake_pool }
+
+    35.times do |i|
+      entry = registry.acquire({ 'host' => "h#{i}", 'database' => 'd1' }, "dyn_#{i}", db_adapter: db_adapter)
+      entry.release
+    end
+
+    cache = registry.instance_variable_get(:@pool_keys_cache)
+    expect(cache.size).to eq(20)
+  end
 end
