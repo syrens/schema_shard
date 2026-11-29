@@ -65,6 +65,28 @@ RSpec.describe 'SchemaShard sanitizer, QueryLogger, executor, and stateful Apart
       expect(messages.size).to eq(1)
       expect(messages.first).to eq('==[Shard: shard01 | Tenant: acme] Order Load -> SELECT * FROM orders')
     end
+
+    it 'emits ANSI-colored shard-only tag without a Tenant segment during on_shard when colorize_logging is enabled' do
+      messages = []
+      logger   = double('Logger')
+      allow(logger).to receive(:debug) { |msg| messages << msg }
+      shard_conn = double('ShardConn')
+
+      SchemaShard::QueryLogger.install!(logger: logger)
+      ActiveSupport::LogSubscriber.colorize_logging = true
+
+      SchemaShard::ExecutionContext.with_context(shard_key: 'shard01', config: {}, tenant: nil, read_only: true) do
+        SchemaShard::ExecutionContext.with_connection(shard_conn, double('Pool')) do
+          ActiveSupport::Notifications.instrument('sql.active_record',
+                                                  name: 'Order Load', sql: 'SELECT * FROM orders',
+                                                  connection: shard_conn)
+        end
+      end
+
+      expect(messages).to eq(["\e[33m==[Shard: shard01] Order Load -> SELECT * FROM orders\e[0m"])
+    ensure
+      ActiveSupport::LogSubscriber.colorize_logging = false
+    end
   end
 
   describe 'SchemaShard::Railtie initializers' do

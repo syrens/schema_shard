@@ -48,11 +48,14 @@ module SchemaShard
       stack&.last
     end
 
-    def push_pool_frame(pool, tenant:, tenant_switched:)
+    def push_pool_frame(pool, tenant:, tenant_switched:, tenant_adapter: nil)
       st = state
       frames = (st[POOL_FRAMES_KEY] ||= {}.compare_by_identity)
       stack  = (frames[pool] ||= [])
-      frame  = { tenant: tenant, tenant_switched: tenant_switched, dirty: false, tainted: false }
+      frame  = {
+        tenant: tenant, tenant_switched: tenant_switched,
+        tenant_adapter: tenant_adapter, dirty: false, tainted: false
+      }
       stack.push(frame)
       frame
     end

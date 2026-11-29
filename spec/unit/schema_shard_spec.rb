@@ -347,6 +347,54 @@ RSpec.describe SchemaShard do
         described_class.on_shard('shard01', read_only: true) { :ok }
       end
     end
+
+    it 'preserves Apartment.persistent_schemas across nested .on_shard <-> .with(tenant) transitions' do
+      described_class.configuration.tenant_adapter     = :auto
+      described_class.configuration.persistent_schemas = []
+      conn_ref = fake_conn
+
+      stub_const('::Apartment', Module.new do
+        def self.default_schema     = 'public'
+        def self.persistent_schemas = ['shared_extensions']
+      end)
+      stub_const('::Apartment::Tenant', Module.new do
+        define_singleton_method(:current) { @current || 'public' }
+        define_singleton_method(:switch) do |tenant, &blk|
+          prev = @current
+          prev_path = conn_ref.schema_search_path
+          @current = tenant
+          conn_ref.schema_search_path = %("#{tenant}", "shared_extensions")
+          blk.call
+        ensure
+          @current = prev
+          conn_ref.schema_search_path = prev_path || '"public", "shared_extensions"'
+        end
+      end)
+
+      observed = []
+      described_class.with('tenant_a', shard_key: 'shard01') do
+        observed << fake_conn.schema_search_path
+        described_class.on_shard('shard01') { observed << fake_conn.schema_search_path }
+        observed << fake_conn.schema_search_path
+      end
+
+      expect(observed).to eq([
+                               '"tenant_a", "shared_extensions"',
+                               '"public", "shared_extensions"',
+                               '"tenant_a", "shared_extensions"'
+                             ])
+      expect(fake_conn.schema_search_path).to eq('"public", "shared_extensions"')
+
+      inner_observed = []
+      described_class.on_shard('shard01') do
+        described_class.with('tenant_a', shard_key: 'shard01') do
+          inner_observed << fake_conn.schema_search_path
+        end
+        inner_observed << fake_conn.schema_search_path
+      end
+      expect(inner_observed).to eq(['"tenant_a", "shared_extensions"', '"public", "shared_extensions"'])
+      expect(fake_conn.schema_search_path).to eq('"public", "shared_extensions"')
+    end
   end
 
   describe 'read-only enforcement' do
@@ -475,6 +523,26 @@ RSpec.describe SchemaShard do
       end.to raise_error('boom')
 
       expect(SchemaShard.current_shard_label).to be_nil
+    end
+  end
+
+  describe 'PostGIS adapter routing' do
+    it 'routes adapter: postgis through DatabaseAdapters::Postgresql with persistent_schemas' do
+      described_class.configuration.persistent_schemas = ['postgis']
+      described_class.configuration.shards = {
+        'test' => {
+          'geo_shard' => { 'adapter' => 'postgis', 'host' => 'geo.internal', 'database' => 'geo_prod' }
+        }
+      }
+
+      observed_inside = nil
+      described_class.with('tenant_acme', shard_key: 'geo_shard') do
+        observed_inside = fake_conn.schema_search_path
+      end
+
+      expect(SchemaShard::DatabaseAdapters.for('postgis')).to equal(SchemaShard::DatabaseAdapters::Postgresql.instance)
+      expect(observed_inside).to eq('"tenant_acme", "postgis"')
+      expect(fake_conn.schema_search_path).to eq('"public", "postgis"')
     end
   end
 end
