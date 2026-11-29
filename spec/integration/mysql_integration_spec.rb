@@ -144,5 +144,36 @@ if ENV['MYSQL_INTEGRATION'] == '1'
       expect(observed).to eq([['acme_row'], ['default_row'], ['acme_row'], ['default_row'], ['acme_row']])
       expect(SchemaShard.on_shard('mysql_shard') { item_model.pluck(:name) }).to eq(['default_row'])
     end
+
+    it 'supports nested Model.with_connection and prevents cross-tenant query cache leakage under concurrent Model.cache' do
+      SchemaShard.with('tenant_acme') do
+        rows = item_model.with_connection do |conn|
+          expect(conn).to equal(SchemaShard.active_connection)
+          conn.select_values('SELECT name FROM items')
+        end
+        expect(rows).to eq(['acme_row'])
+      end
+      expect(SchemaShard.total_active_connections).to eq(0)
+
+      results = Queue.new
+      threads = Array.new(6) do
+        Thread.new do
+          item_model.cache do
+            3.times do
+              acme   = SchemaShard.with('tenant_acme') { item_model.pluck(:name) }
+              globex = SchemaShard.with('tenant_globex') { item_model.pluck(:name) }
+              results << [acme, globex]
+            end
+          end
+        end
+      end
+      threads.each(&:join)
+
+      until results.empty?
+        acme, globex = results.pop
+        expect(acme).to eq(['acme_row'])
+        expect(globex).to eq(['globex_row'])
+      end
+    end
   end
 end
