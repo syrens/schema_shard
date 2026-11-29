@@ -108,7 +108,7 @@ RSpec.describe 'SQLite3 live integration' do
     end.to raise_error(SchemaShard::ConfigurationError)
   end
 
-  it 'prevents sticky-lease leaks when Rails 8 lease_connection / retrieve_connection are used inside a block' do
+  it 'prevents sticky-lease leaks when Rails 8 lease_connection / retrieve_connection / with_connection are used inside a block' do
     SchemaShard.configuration.shards = {
       'test' => {
         'shard01' => { 'adapter' => 'sqlite3', 'database' => shard_db, 'pool' => 1 }
@@ -119,6 +119,7 @@ RSpec.describe 'SQLite3 live integration' do
     SchemaShard.on_shard('shard01') do
       expect(item_model.lease_connection).to equal(SchemaShard.active_connection)
       expect(item_model.retrieve_connection).to equal(SchemaShard.active_connection)
+      item_model.with_connection { |conn| expect(conn).to equal(SchemaShard.active_connection) }
       expect(item_model.pluck(:name)).to eq(['shard01_item'])
     end
 
@@ -178,5 +179,182 @@ RSpec.describe 'SQLite3 live integration' do
 
     expect(status.exitstatus).to eq(0)
     expect(SchemaShard.on_shard('shard01') { item_model.pluck(:name) }).to eq(['shard01_item'])
+  end
+
+  it 'routes ApplicationRecord (primary_abstract_class) and STI subclasses while keeping excluded STI hierarchies on primary' do
+    [ActiveRecord::Base.connection, nil].each_with_index do |existing_conn, idx|
+      target_block = proc do |c|
+        c.create_table(:spec_orders, force: true) do |t|
+          t.string :type
+          t.string :ref
+        end
+        c.create_table(:spec_accounts, force: true) do |t|
+          t.string :type
+          t.string :slug
+        end
+        label = idx.zero? ? 'primary' : 'shard'
+        c.execute("INSERT INTO spec_orders (type, ref) VALUES ('SpecSpecialOrder', '#{label}_special')")
+        c.execute("INSERT INTO spec_accounts (type, slug) VALUES ('SpecEnterpriseAccount', '#{label}_acct')")
+      end
+
+      if existing_conn
+        target_block.call(existing_conn)
+      else
+        SchemaShard.on_shard('shard01', read_only: false) { target_block.call(ActiveRecord::Base.connection) }
+      end
+    end
+
+    app_record = Class.new(ActiveRecord::Base)
+    stub_const('ApplicationRecord', app_record)
+    ApplicationRecord.primary_abstract_class
+
+    order_klass = Class.new(ApplicationRecord) { self.table_name = 'spec_orders' }
+    stub_const('SpecOrder', order_klass)
+    stub_const('SpecSpecialOrder', Class.new(SpecOrder))
+
+    account_klass = Class.new(ApplicationRecord) { self.table_name = 'spec_accounts' }
+    stub_const('SpecAccount', account_klass)
+    stub_const('SpecEnterpriseAccount', Class.new(SpecAccount))
+
+    SchemaShard.configuration.excluded_models = ['SpecAccount']
+
+    SchemaShard.on_shard('shard01') do
+      expect(SchemaShard.routable_model?(ApplicationRecord)).to be(true)
+      expect(SchemaShard.routable_model?(SpecOrder)).to be(true)
+      expect(SchemaShard.routable_model?(SpecSpecialOrder)).to be(true)
+      expect(SchemaShard.routable_model?(SpecAccount)).to be(false)
+      expect(SchemaShard.routable_model?(SpecEnterpriseAccount)).to be(false)
+
+      expect(SpecSpecialOrder.pluck(:ref)).to eq(['shard_special'])
+      expect(SpecEnterpriseAccount.pluck(:slug)).to eq(['primary_acct'])
+    end
+
+    expect(SpecSpecialOrder.pluck(:ref)).to eq(['primary_special'])
+  ensure
+    ActiveRecord.application_record_class = nil
+  end
+
+  it 'handles live multi-thread PoolRegistry contention, LRU eviction, and PoolLimitExceededError across real ConnectionPools' do
+    6.times do |i|
+      db_path = File.join(tmpdir, "tenant_t#{i}.sqlite3")
+      pool_cfg = ActiveRecord::ConnectionAdapters::PoolConfig.new(
+        ActiveRecord::Base,
+        ActiveRecord::DatabaseConfigurations::HashConfig.new('test', db_path, { adapter: 'sqlite3', database: db_path }),
+        :writing,
+        :"seed_t#{i}"
+      )
+      pool = ActiveRecord::ConnectionAdapters::ConnectionPool.new(pool_cfg)
+      pool.with_connection do |conn|
+        conn.create_table(:items, force: true) { |t| t.string :name }
+        conn.execute("INSERT INTO items (name) VALUES ('row_t#{i}')")
+      end
+      pool.disconnect!
+    end
+
+    SchemaShard.configuration.max_pools         = 3
+    SchemaShard.configuration.cleanup_threshold = 2
+
+    # 1. Deterministic saturation: 3 active threads hold all 3 pools; a 4th raises PoolLimitExceededError
+    ready   = Queue.new
+    release = Queue.new
+    holders = Array.new(3) do |i|
+      Thread.new do
+        SchemaShard.with("t#{i}", shard_key: 'tenants') do
+          expect(item_model.pluck(:name)).to eq(["row_t#{i}"])
+          ready << i
+          release.pop
+        end
+      end
+    end
+    3.times { ready.pop }
+
+    expect do
+      SchemaShard.with('t3', shard_key: 'tenants') { item_model.pluck(:name) }
+    end.to raise_error(SchemaShard::PoolLimitExceededError)
+
+    3.times { release << :done }
+    holders.each(&:join)
+
+    # Once released, LRU eviction reclaims idle pools cleanly
+    expect(SchemaShard.with('t3', shard_key: 'tenants') { item_model.pluck(:name) }).to eq(['row_t3'])
+    expect(SchemaShard.pool_count).to be <= 3
+
+    # 2. High-contention concurrent churn across 6 tenants with max_pools = 3
+    unexpected_errors = Queue.new
+    mismatches        = Queue.new
+    workers = Array.new(6) do |i|
+      Thread.new do
+        8.times do
+          rows = SchemaShard.with("t#{i}", shard_key: 'tenants') { item_model.pluck(:name) }
+          mismatches << [i, rows] unless rows == ["row_t#{i}"]
+        rescue SchemaShard::PoolLimitExceededError
+          # Expected transiently when >3 distinct tenants execute simultaneously
+          Thread.pass
+        rescue StandardError => e
+          unexpected_errors << e
+        end
+      end
+    end
+    workers.each(&:join)
+
+    expect(unexpected_errors).to be_empty
+    expect(mismatches).to be_empty
+    expect(SchemaShard.pool_count).to be <= 3
+    expect(SchemaShard.total_active_connections).to eq(0)
+  end
+
+  it 'rotates live SQLite pools cleanly on reload_config! while in-flight threads finish without error' do
+    shard_v2_db = File.join(tmpdir, 'shard02.sqlite3')
+    v2_cfg = ActiveRecord::ConnectionAdapters::PoolConfig.new(
+      ActiveRecord::Base,
+      ActiveRecord::DatabaseConfigurations::HashConfig.new('test', shard_v2_db,
+                                                           { adapter: 'sqlite3', database: shard_v2_db }),
+      :writing,
+      :seed_v2
+    )
+    v2_pool = ActiveRecord::ConnectionAdapters::ConnectionPool.new(v2_cfg)
+    v2_pool.with_connection do |conn|
+      conn.create_table(:items, force: true) { |t| t.string :name }
+      conn.execute("INSERT INTO items (name) VALUES ('shard02_item')")
+    end
+    v2_pool.disconnect!
+
+    entered = Queue.new
+    proceed = Queue.new
+    errors  = Queue.new
+    inflight_results = Queue.new
+
+    in_flight = Array.new(3) do
+      Thread.new do
+        SchemaShard.on_shard('shard01') do
+          entered << true
+          proceed.pop
+          inflight_results << item_model.pluck(:name)
+        end
+      rescue StandardError => e
+        errors << e
+      end
+    end
+
+    3.times { entered.pop }
+
+    # Rotate shard01 -> shard_v2_db while 3 threads are mid-block on the v1 pool
+    SchemaShard.configuration.shards = {
+      'test' => { 'shard01' => { 'adapter' => 'sqlite3', 'database' => shard_v2_db } }
+    }
+    SchemaShard.reload_config!
+
+    # New callers immediately see shard_v2_db while v1 threads are still active
+    expect(SchemaShard.on_shard('shard01') { item_model.pluck(:name) }).to eq(['shard02_item'])
+
+    3.times { proceed << true }
+    in_flight.each(&:join)
+
+    expect(errors).to be_empty
+    3.times { expect(inflight_results.pop).to eq(['shard01_item']) }
+
+    SchemaShard.cleanup_unused_pools!
+    expect(SchemaShard.on_shard('shard01') { item_model.pluck(:name) }).to eq(['shard02_item'])
+    expect(SchemaShard.total_active_connections).to eq(0)
   end
 end

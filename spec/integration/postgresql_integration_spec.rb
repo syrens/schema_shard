@@ -173,9 +173,20 @@ if ENV['PG_INTEGRATION'] == '1'
       expect(SchemaShard.on_shard('pg_shard') { item_model.pluck(:name) }).to eq(['public_row'])
     end
 
-    it 'supports shard-only routing (.on_shard) and explicit .with_public' do
+    it 'supports shard-only routing (.on_shard), explicit .with_public, and nested Model.with_connection' do
       expect(SchemaShard.on_shard('pg_shard') { item_model.pluck(:name) }).to eq(['public_row'])
       expect(SchemaShard.with_public { item_model.pluck(:name) }).to eq(['public_row'])
+
+      SchemaShard.with('tenant_acme') do
+        yielded_rows = item_model.with_connection do |conn|
+          expect(conn).to equal(SchemaShard.active_connection)
+          conn.select_values('SELECT name FROM items')
+        end
+        expect(yielded_rows).to eq(['acme_row'])
+        expect(item_model.pluck(:name)).to eq(['acme_row'])
+      end
+
+      expect(SchemaShard.total_active_connections).to eq(0)
     end
 
     it 'enforces dual-layer read-only protection (Ruby + PostgreSQL session variable) and allows read_only: false' do
@@ -321,6 +332,71 @@ if ENV['PG_INTEGRATION'] == '1'
         expect(acme).to eq(['acme_row'])
         expect(globex).to eq(['globex_row'])
       end
+    end
+
+    it 'drives Apartment::Tenant.switch on shard connections while preserving persistent_schemas, excluded_models, and primary tenant' do
+      conn = ActiveRecord::Base.connection
+      conn.execute('CREATE SCHEMA IF NOT EXISTS shared_extensions')
+      conn.execute('DROP TABLE IF EXISTS "shared_extensions".shared_lookups')
+      conn.execute('CREATE TABLE "shared_extensions".shared_lookups (id serial PRIMARY KEY, code varchar NOT NULL)')
+      conn.execute("INSERT INTO \"shared_extensions\".shared_lookups (code) VALUES ('ext_v1')")
+      conn.execute('DROP TABLE IF EXISTS "public".spec_accounts')
+      conn.execute('CREATE TABLE "public".spec_accounts (id serial PRIMARY KEY, slug varchar NOT NULL)')
+      conn.execute("INSERT INTO \"public\".spec_accounts (slug) VALUES ('primary_account')")
+
+      lookup_model = Class.new(ActiveRecord::Base) { self.table_name = 'shared_lookups' }
+      account_model = Class.new(ActiveRecord::Base) { self.table_name = 'spec_accounts' }
+      stub_const('SpecAccount', account_model)
+
+      stub_const('::Apartment', Module.new do
+        def self.default_schema     = 'public'
+        def self.persistent_schemas = ['shared_extensions']
+        def self.excluded_models    = ['SpecAccount']
+      end)
+      stub_const('::Apartment::Tenant', Module.new do
+        define_singleton_method(:current) { @current || 'tenant_globex' }
+        define_singleton_method(:switch) do |tenant, &blk|
+          prev_tenant = @current
+          ar_conn     = ActiveRecord::Base.connection
+          prev_path   = ar_conn.schema_search_path
+          @current    = tenant
+          ar_conn.schema_search_path = %("#{tenant}", "shared_extensions")
+          ar_conn.clear_cache!
+          blk.call
+        ensure
+          @current = prev_tenant
+          if ar_conn && prev_path
+            ar_conn.schema_search_path = prev_path
+            ar_conn.clear_cache!
+          end
+        end
+      end)
+
+      SchemaShard.configuration.tenant_adapter     = :auto
+      SchemaShard.configuration.persistent_schemas = []
+
+      # Simulate an active request already switched to tenant_globex on the primary connection
+      conn.schema_search_path = '"tenant_globex", "shared_extensions"'
+
+      observed = []
+      SchemaShard.with('tenant_acme', shard_key: 'pg_shard') do
+        observed << [item_model.pluck(:name), lookup_model.pluck(:code), SpecAccount.connection.equal?(conn)]
+        SchemaShard.on_shard('pg_shard') do
+          observed << [item_model.pluck(:name), lookup_model.pluck(:code)]
+        end
+        # Regression guard for M1: shared_extensions must remain on search_path after inner .on_shard exits
+        observed << [item_model.pluck(:name), lookup_model.pluck(:code)]
+      end
+
+      expect(observed).to eq([
+                               [['acme_row'], ['ext_v1'], true],
+                               [['public_row'], ['ext_v1']],
+                               [['acme_row'], ['ext_v1']]
+                             ])
+      expect(item_model.pluck(:name)).to eq(['globex_row'])
+      expect(lookup_model.pluck(:code)).to eq(['ext_v1'])
+    ensure
+      ActiveRecord::Base.connection.schema_search_path = '"$user", public'
     end
   end
 end

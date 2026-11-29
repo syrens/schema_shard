@@ -5,7 +5,7 @@ require_relative 'lib/schema_shard/version'
 Gem::Specification.new do |spec|
   spec.name = 'schema_shard'
   spec.version = SchemaShard::VERSION
-  spec.authors = ['Raynald Serenas (Syrns)']
+  spec.authors = ['Raynald Serenas (syrens)']
   spec.email = ['raynald.serenas@gmail.com']
 
   spec.summary = 'Rails 8-first database sharding and read-replica routing with optional multi-tenant isolation.'
@@ -20,7 +20,6 @@ Gem::Specification.new do |spec|
   spec.license = 'MIT'
   spec.required_ruby_version = '>= 3.2.0'
 
-  spec.metadata['homepage_uri'] = spec.homepage
   spec.metadata['source_code_uri'] = 'https://github.com/syrens/schema_shard'
   spec.metadata['changelog_uri'] = 'https://github.com/syrens/schema_shard/blob/main/CHANGELOG.md'
   spec.metadata['bug_tracker_uri'] = 'https://github.com/syrens/schema_shard/issues'

@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `TenantAdapters.resolve` (`:auto`) now takes an optional `db_adapter:` keyword and only selects `TenantAdapters::Apartment` for PostgreSQL shards when `ros-apartment` is loaded, falling back to `TenantAdapters::Native` for MySQL/Trilogy, SQLite3, and generic shards so heterogeneous multi-DB setups remain isolated. Apps using `ros-apartment` on MySQL should set `config.tenant_adapter = :apartment` explicitly.
 
 ### Fixed
-- Prevented cross-tenant namespace leaks when nesting `SchemaShard.on_shard` or `:optional` `SchemaShard.with(nil)` inside `SchemaShard.with(tenant)` on the same PostgreSQL or MySQL shard connection (including `A -> B -> A` re-entry) by temporarily switching to the shard's default namespace and restoring the enclosing tenant on exit.
+- Prevented cross-tenant namespace leaks when nesting `SchemaShard.on_shard` or `:optional` `SchemaShard.with(nil)` inside `SchemaShard.with(tenant)` on the same PostgreSQL or MySQL shard connection (including `A -> B -> A` re-entry) by temporarily switching to the shard's default namespace and restoring the enclosing tenant (and any `Apartment.persistent_schemas`) on exit.
 - Scoped `TenantAdapters::Apartment#default_namespace` (`Apartment.default_schema`) to PostgreSQL shards and routed non-namespace engines through `db_adapter.switch_namespace` fail-closed guards.
 - Rejected nested `read_only: false` escalation inside `read_only: true` blocks before acquiring or creating a writable connection pool.
 - Capped `PoolRegistry` key cache size (`max_pools * 10`) to bound memory under dynamic shard keys.

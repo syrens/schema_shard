@@ -373,7 +373,9 @@ module SchemaShard
       default_reset   = tenant_switched ? nil : nested_default_reset(scope, enclosing)
       tenant_switched ||= !default_reset.nil?
       ExecutionContext.mark_pool_frames_dirty(pool) if reentrant && tenant_switched
-      frame = ExecutionContext.push_pool_frame(pool, tenant: scope[:tenant], tenant_switched: tenant_switched)
+      frame = ExecutionContext.push_pool_frame(
+        pool, tenant: scope[:tenant], tenant_switched: tenant_switched, tenant_adapter: scope[:tenant_adapter]
+      )
 
       begin
         scope[:db_adapter].prepare_connection(conn, read_only: scope[:read_only])
@@ -440,17 +442,25 @@ module SchemaShard
         sanitizer.verify_nested_clean!(
           pool, conn,
           shard_key: scope[:shard_key], db_adapter: scope[:db_adapter],
-          tenant_adapter: scope[:tenant_adapter], shard_config: scope[:shard_config],
+          tenant_adapter: cleanup_tenant_adapter(enclosing[:tenant_adapter], scope[:db_adapter]),
+          shard_config: scope[:shard_config],
           outer_tenant: enclosing[:tenant], tenant_switched: tenant_switched, verify_live: block_raised
         )
       else
         sanitizer.sanitize_before_checkin(
           pool, conn,
           shard_key: scope[:shard_key], db_adapter: scope[:db_adapter],
-          tenant_adapter: scope[:tenant_adapter], shard_config: scope[:shard_config],
+          tenant_adapter: cleanup_tenant_adapter(scope[:tenant_adapter], scope[:db_adapter]),
+          shard_config: scope[:shard_config],
           tenant_switched: tenant_switched, verify_live: block_raised
         )
       end
+    end
+
+    def cleanup_tenant_adapter(adapter, db_adapter)
+      return adapter if adapter && !adapter.is_a?(TenantAdapters::None)
+
+      TenantAdapters.resolve(configuration, db_adapter: db_adapter)
     end
 
     def excluded_model?(klass)

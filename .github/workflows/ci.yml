@@ -55,6 +55,7 @@ jobs:
         with:
           ruby-version: ${{ matrix.ruby }}
           bundler-cache: true
+          cache-version: pg-trilogy
 
       - name: Run RSpec (unit + SQLite + PostgreSQL 16 + MySQL 8 live integration)
         env:
@@ -104,6 +105,7 @@ jobs:
         with:
           ruby-version: '3.3'
           bundler-cache: true
+          cache-version: mysql2
 
       - name: Run MariaDB 11 + mysql2 live integration spec
         env:
@@ -143,6 +145,7 @@ jobs:
         with:
           ruby-version: '3.3'
           bundler-cache: true
+          cache-version: mysql2
 
       - name: Run MySQL 8.0 + mysql2 live integration spec
         env:
@@ -151,3 +154,62 @@ jobs:
           MYSQL_PASSWORD: root
           MYSQL_DATABASE: schema_shard_test
         run: bundle exec rspec spec/integration/mysql_integration_spec.rb
+
+  rails-8-0:
+    runs-on: ubuntu-latest
+    env:
+      ACTIVERECORD_VERSION: '8.0'
+      PG_INTEGRATION: '1'
+      MYSQL_INTEGRATION: '1'
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: schema_shard_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: schema_shard_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping --silent"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install DB client dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libpq-dev
+
+      - name: Set up Ruby & bundle with ActiveRecord 8.0
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+          cache-version: rails80-pg-trilogy
+
+      - name: Run full RSpec suite on ActiveRecord 8.0
+        env:
+          PG_HOST: 127.0.0.1
+          PG_USER: postgres
+          PG_PASSWORD: postgres
+          PG_DATABASE: schema_shard_test
+          MYSQL_HOST: 127.0.0.1
+          MYSQL_USER: root
+          MYSQL_PASSWORD: root
+          MYSQL_DATABASE: schema_shard_test
+        run: bundle exec rspec
