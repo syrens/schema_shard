@@ -1,8 +1,47 @@
 # SchemaShard
 
+[![Gem Version](https://badge.fury.io/rb/schema_shard.svg)](https://rubygems.org/gems/schema_shard)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/syrens/schema_shard/blob/main/LICENSE.txt)
+[![Rails 8.0+](https://img.shields.io/badge/Rails-8.0%2B-CC0000.svg)](https://rubyonrails.org)
+
 **Rails 8-first database sharding and read-replica routing with optional, fail-closed multi-tenant isolation.**
 
 `schema_shard` gives Rails 8+ applications dynamic, LRU-managed shard and read-replica connection pooling across **PostgreSQL**, **MySQL / MariaDB** (`mysql2` & `trilogy`), **SQLite3**, and custom ActiveRecord adapters — with flexible tenant isolation (`ros-apartment`, native DB switching, or pure shard-only routing).
+
+```ruby
+# Route tenant queries to a read-only replica with fail-closed isolation
+SchemaShard.with('acme_corp', shard_key: 'replica_1') do
+  Order.where(status: 'paid').count
+end
+
+# Route writes directly to a dedicated shard without tenant switching
+SchemaShard.on_shard('write_shard_2', read_only: false) do
+  AuditLog.create!(event: 'synced')
+end
+```
+
+## Why `schema_shard` vs. Native `ActiveRecord::Base.connected_to`?
+
+- **Dynamic, Config-Driven Shards**: Load and reload shards dynamically from `config/shards.yml` (or a runtime `Proc`) without hardcoding static `connects_to` shard maps on model classes at boot.
+- **Bounded LRU Pool Lifecycle**: Enforce process-wide pool limits (`max_pools`) with atomic Dekker-style refcounting so hundreds of shards or per-tenant databases never exhaust database connections.
+- **Fail-Closed Multi-Tenant Isolation**: Combine shard/replica routing with verified tenant switching (`search_path`, `USE`, or `%{tenant}` SQLite files) that blocks cross-tenant leaks, open-transaction switches, and silent `public` schema fallbacks.
+
+## Contents
+
+- [Features](#features)
+- [Installation](#installation)
+- [Usage](#usage)
+- [Configuration](#configuration)
+  - [Shared Setup](#1-shared-setup--how-configshardsyml-is-loaded)
+  - [PostgreSQL](#2-postgresql-postgresql-postgis)
+  - [MySQL / MariaDB](#3-mysql--mariadb-trilogy-mysql2)
+  - [SQLite3](#4-sqlite3-sqlite3)
+  - [Generic & Custom Adapters](#5-generic--custom-adapters)
+  - [Security Practices](#6-environment-variables-credentials--security-practices)
+  - [Validation & Common Mistakes](#7-validating-a-configuration--common-setup-mistakes)
+- [Production Notes](#production-notes)
+- [Development](#development)
+- [License](#license)
 
 ## Features
 
@@ -34,6 +73,68 @@ Install and generate the initializer and `config/shards.yml` template:
 ```bash
 bundle install
 bin/rails generate schema_shard:install
+```
+
+## Usage
+
+### Multi-Tenant + Shard Routing (PostgreSQL, MySQL, SQLite)
+
+```ruby
+SchemaShard.with('acme_corp', shard_key: 'replica_1') do
+  Order.where(status: 'paid').count
+end
+```
+
+### Shard-Only Routing (No Schema/Tenant Selection)
+
+```ruby
+# Uses the shard's default schema/database regardless of tenant_mode
+SchemaShard.on_shard('replica_1') do
+  Order.where(status: 'paid').count
+end
+```
+
+### Explicit Default (`public`) Schema Access
+
+```ruby
+SchemaShard.with_public(shard_key: 'replica_1') do
+  Account.count
+end
+```
+
+### Writable Shards
+
+```ruby
+SchemaShard.on_shard('write_shard_2', read_only: false) do
+  AuditLog.create!(event: 'synced')
+end
+```
+
+### Sidekiq & Puma Integration
+
+```ruby
+# config/initializers/sidekiq.rb
+Sidekiq.configure_server do |config|
+  config.server_middleware do |chain|
+    chain.add SchemaShard::Middleware::Sidekiq
+  end
+end
+```
+
+In Rails apps, fork safety is enabled automatically on Ruby 3.1+ via `Process._fork` (when `config.auto_fork_safety = true`). Standalone / non-Rails apps can call `SchemaShard.install_fork_hook!` at boot, or you can call `SchemaShard.discard_pools_after_fork!` explicitly in `config/puma.rb`:
+
+```ruby
+on_worker_boot do
+  SchemaShard.discard_pools_after_fork!
+end
+```
+
+### Observability (Prometheus & StatsD)
+
+```ruby
+SchemaShard.metrics             # => Hash snapshot (global, per_shard, pools, timestamp)
+SchemaShard.prometheus_metrics  # => Prometheus text exposition format
+SchemaShard.statsd_metrics      # => Array of StatsD/DogStatsD gauge descriptors
 ```
 
 ## Configuration
@@ -277,7 +378,7 @@ If you rotate credentials or edit `config/shards.yml` at runtime, call `SchemaSh
 - **Environment or `config_root_key` mismatch**: Raising `Environment '<env>' not found` usually means `config/shards.yml` is missing a block for the current `Rails.env` (for example `staging:`), or wraps environments under a top-level key without matching `config.config_root_key`.
 - **Connection math across processes**: Total connections to a database equal `(web + worker processes) × pool` (and up to `max_pools` distinct pools per process when using per-tenant SQLite or many shards, plus separate `:reading` and `:writing` pools if a shard is called with both `read_only: true` and `read_only: false`). Size `pool` and `max_pools` within your database's `max_connections` budget (or place PgBouncer in front of PostgreSQL shards).
 
-### Production Notes
+## Production Notes
 
 - **Read-Only Defense in Depth**: `read_only: true` applies both `ActiveRecord::Base.while_preventing_writes` (which prevents writes thread-wide for the duration of the block, including `excluded_models`) and DB-level session read-only flags. In production, always back read replicas with a **read-only database role/user** as well.
 - **Open Transactions & Nested Switches**: Nested different-tenant switches inside an open database transaction are rejected fail-closed (`SchemaShard::TaintedConnectionError`), and the tainted pool frame blocks any further queries even if the error is rescued.
@@ -289,68 +390,6 @@ If you rotate credentials or edit `config/shards.yml` at runtime, call `SchemaSh
 - **`ros-apartment` Persistent Schemas**: When using `ros-apartment`, configure persistent schemas via `Apartment.persistent_schemas` and leave `SchemaShard.configuration.persistent_schemas` empty (or identical) so fast-path namespace checks match `Apartment::Tenant.switch`.
 - **Fiber Concurrency (Falcon / Async)**: Set `config.active_support.isolation_level = :fiber` in Rails 8 so `ActiveSupport::IsolatedExecutionState` isolates shard context per Fiber.
 - **Standalone / Non-Rails Apps**: Call `SchemaShard.install!` once at boot to prepend `SchemaShard::ConnectionPatch` onto `ActiveRecord::Base`, and call `SchemaShard.install_fork_hook!` if your process forks (in Rails, the Railtie installs both automatically).
-
-## Usage
-
-### Multi-Tenant + Shard Routing (PostgreSQL, MySQL, SQLite)
-
-```ruby
-SchemaShard.with('acme_corp', shard_key: 'replica_1') do
-  Order.where(status: 'paid').count
-end
-```
-
-### Shard-Only Routing (No Schema/Tenant Selection)
-
-```ruby
-# Uses the shard's default schema/database regardless of tenant_mode
-SchemaShard.on_shard('replica_1') do
-  Order.where(status: 'paid').count
-end
-```
-
-### Explicit Default (`public`) Schema Access
-
-```ruby
-SchemaShard.with_public(shard_key: 'replica_1') do
-  Account.count
-end
-```
-
-### Writable Shards
-
-```ruby
-SchemaShard.on_shard('write_shard_2', read_only: false) do
-  AuditLog.create!(event: 'synced')
-end
-```
-
-### Sidekiq & Puma Integration
-
-```ruby
-# config/initializers/sidekiq.rb
-Sidekiq.configure_server do |config|
-  config.server_middleware do |chain|
-    chain.add SchemaShard::Middleware::Sidekiq
-  end
-end
-```
-
-In Rails apps, fork safety is enabled automatically on Ruby 3.1+ via `Process._fork` (when `config.auto_fork_safety = true`). Standalone / non-Rails apps can call `SchemaShard.install_fork_hook!` at boot, or you can call `SchemaShard.discard_pools_after_fork!` explicitly in `config/puma.rb`:
-
-```ruby
-on_worker_boot do
-  SchemaShard.discard_pools_after_fork!
-end
-```
-
-### Observability (Prometheus & StatsD)
-
-```ruby
-SchemaShard.metrics             # => Hash snapshot (global, per_shard, pools, timestamp)
-SchemaShard.prometheus_metrics  # => Prometheus text exposition format
-SchemaShard.statsd_metrics      # => Array of StatsD/DogStatsD gauge descriptors
-```
 
 ## Development
 
