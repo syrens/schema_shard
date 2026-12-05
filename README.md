@@ -376,7 +376,19 @@ If you rotate credentials or edit `config/shards.yml` at runtime, call `SchemaSh
 - **Blank `ENV['...']` URL in production**: If `url: <%= ENV['SHARD01_DATABASE_URL'] %>` evaluates to `nil` and neither `host` nor `database` is set, `ConfigLoader` raises `ArgumentError: Shard '...' must explicitly configure either 'url' or both 'host' and 'database'`.
 - **Unix socket without `host` or `url`**: On PostgreSQL and MySQL, `validate_config!` requires `url` or `host` + `database`. For local Unix sockets, pass the socket directory as `host: /var/run/postgresql` (PostgreSQL) or include `host: localhost` alongside `socket:` (MySQL), or use a `url:`.
 - **Environment or `config_root_key` mismatch**: Raising `Environment '<env>' not found` usually means `config/shards.yml` is missing a block for the current `Rails.env` (for example `staging:`), or wraps environments under a top-level key without matching `config.config_root_key`.
-- **Connection math across processes**: Total connections to a database equal `(web + worker processes) × pool` (and up to `max_pools` distinct pools per process when using per-tenant SQLite or many shards, plus separate `:reading` and `:writing` pools if a shard is called with both `read_only: true` and `read_only: false`). Size `pool` and `max_pools` within your database's `max_connections` budget (or place PgBouncer in front of PostgreSQL shards).
+- **Connection math across processes**: Each Ruby process maintains its own `PoolRegistry` bounded by `max_pools` (including separate `:reading` and `:writing` pools if a shard is called with both `read_only: true` and `read_only: false`).
+
+> [!IMPORTANT]
+> **Deploy Checklist — Connection Ceiling Formula**
+>
+> ```text
+> max_shard_connections = (web + worker processes) × max_pools × pool
+> ```
+>
+> - **Single shard (one mode):** `(web + worker processes) × pool` (or `× 2` if the same shard receives both `read_only: true` and `read_only: false` traffic).
+> - **Hard ceiling across all shards/tenants:** `(web + worker processes) × max_pools × pool` (both read-only and writable pools count toward `max_pools` per process).
+>
+> Check this ceiling against your database's `max_connections` budget before raising `pool` or `SCHEMA_SHARD_MAX_POOLS` (or place PgBouncer in front of PostgreSQL shards).
 
 ## Production Notes
 
