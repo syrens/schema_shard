@@ -47,11 +47,11 @@ end
 
 - **Multi-Database by Design**: Auto-detects the database engine per shard from `adapter:` in `config/shards.yml`:
   - **PostgreSQL (`postgresql`, `postgis`)**: `ros-apartment` or zero-dependency native `search_path` switching, `default_transaction_read_only = on`, and fail-closed `PG::PQTRANS_IDLE` verification.
-  - **MySQL / MariaDB (`mysql2`, `trilogy`)**: `ros-apartment` or native `USE \`tenant_db\`` switching, `transaction_read_only = 1`, and open-transaction checks.
+  - **MySQL / MariaDB (`mysql2`, `trilogy`)**: `ros-apartment` or native `USE \`tenant_db\``switching,`transaction_read_only = 1`, and open-transaction checks.
   - **SQLite3 (`sqlite3`)**: Shard-only routing or per-tenant `.sqlite3` file templates (`storage/tenants/%{tenant}.sqlite3`) backed by LRU pool eviction and `PRAGMA query_only = ON`.
   - **Generic / Custom**: Register custom database or tenant adapters via `SchemaShard::DatabaseAdapters.register`.
 - **Flexible Tenant Modes**:
-  - `:strict` *(default)* — Fail-closed. `nil`, blank, system schemas (`pg_*`, `information_schema`), or accidental `public` fallback raise `SchemaShard::InvalidTenantError`.
+  - `:strict` _(default)_ — Fail-closed. `nil`, blank, system schemas (`pg_*`, `information_schema`), or accidental `public` fallback raise `SchemaShard::InvalidTenantError`.
   - `:optional` — `nil` tenant gracefully falls back to the shard's default schema/database.
   - `:none` — Pure database sharding / read-replica routing with zero tenant switching.
   - `SchemaShard.on_shard('shard01')` — Explicit shard-only routing regardless of `tenant_mode`.
@@ -188,20 +188,20 @@ end
 
 #### Shared Shard Settings Reference
 
-| Key | Required? | Default (when omitted) | Handled by | What it controls |
-|---|---|---|---|---|
-| `adapter` | Recommended | `'postgresql'` (or inferred from `url:` scheme) | `SchemaShard` & Active Record | Selects both the `SchemaShard::DatabaseAdapters` strategy and the Active Record connection adapter (`postgresql`, `postgis`, `trilogy`, `mysql2`, `sqlite3`, or custom). |
-| `url` | Either `url` **or** `host` + `database` (SQLite/Generic: `url` or `database`) | — | `SchemaShard` (`ConnectionUrlResolver`) | Full connection URI (e.g., `postgres://...`, `trilogy://...`, `sqlite3://...`). Explicit sibling keys override values parsed from `url`. |
-| `host` | Required on PG & MySQL when `url` is omitted | — | `SchemaShard` & Active Record | Database hostname, IP, or (on PostgreSQL) absolute Unix socket directory path. |
-| `port` | Optional | Driver default (`5432` PG, `3306` MySQL) | Active Record / driver | TCP port of the database server. |
-| `database` | Required when `url` is omitted | — | `SchemaShard` & Active Record | Database name (or file path / `%{tenant}` template on SQLite3). On MySQL, also acts as the shard's default namespace. |
-| `username` | Optional | Driver default (OS user / `root`) | Active Record / driver | Database login role. Always use **`username`** (Active Record's key), not `user`. |
-| `password` | Optional | `nil` | Active Record / driver | Database password. Interpolate from `ENV` rather than committing plaintext. |
-| `pool` | Optional | `config.default_pool_size` (`RAILS_MAX_THREADS` or `5`, min `1`) | `SchemaShard` & Active Record | Max concurrent connections per Ruby process in **this** shard pool. Note that read-only (`read_only: true`) and writable (`read_only: false`) calls on the same shard maintain separate pools. |
-| `checkout_timeout` | Optional | `config.checkout_timeout` (`5` seconds) | `SchemaShard` & Active Record | Seconds a thread waits for a free connection from the shard pool before raising `ActiveRecord::ConnectionTimeoutError`. |
-| `reaping_frequency` | Optional | `config.reaping_frequency` (`10` seconds) | `SchemaShard` & Active Record | Interval in seconds at which Active Record's `ConnectionPool::Reaper` reclaims dead connections. |
-| `encoding` | Optional | `'unicode'` (PG), `'utf8mb4'` (MySQL), unset (SQLite) | `SchemaShard` & Active Record | Client character encoding passed to Active Record. |
-| `variables` | Optional | Merged with read-only flag when `read_only: true` | `SchemaShard` & Active Record | Session variables set on new connections. On read-only pools, `SchemaShard` merges `default_transaction_read_only: 'on'` (PG) or `transaction_read_only: 1` (MySQL) onto any custom `variables` hash. |
+| Key                 | Required?                                                                     | Default (when omitted)                                           | Handled by                              | What it controls                                                                                                                                                                                      |
+| ------------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------------- | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `adapter`           | Recommended                                                                   | `'postgresql'` (or inferred from `url:` scheme)                  | `SchemaShard` & Active Record           | Selects both the `SchemaShard::DatabaseAdapters` strategy and the Active Record connection adapter (`postgresql`, `postgis`, `trilogy`, `mysql2`, `sqlite3`, or custom).                              |
+| `url`               | Either `url` **or** `host` + `database` (SQLite/Generic: `url` or `database`) | —                                                                | `SchemaShard` (`ConnectionUrlResolver`) | Full connection URI (e.g., `postgres://...`, `trilogy://...`, `sqlite3://...`). Explicit sibling keys override values parsed from `url`.                                                              |
+| `host`              | Required on PG & MySQL when `url` is omitted                                  | —                                                                | `SchemaShard` & Active Record           | Database hostname, IP, or (on PostgreSQL) absolute Unix socket directory path.                                                                                                                        |
+| `port`              | Optional                                                                      | Driver default (`5432` PG, `3306` MySQL)                         | Active Record / driver                  | TCP port of the database server.                                                                                                                                                                      |
+| `database`          | Required when `url` is omitted                                                | —                                                                | `SchemaShard` & Active Record           | Database name (or file path / `%{tenant}` template on SQLite3). On MySQL, also acts as the shard's default namespace.                                                                                 |
+| `username`          | Optional                                                                      | Driver default (OS user / `root`)                                | Active Record / driver                  | Database login role. Always use **`username`** (Active Record's key), not `user`.                                                                                                                     |
+| `password`          | Optional                                                                      | `nil`                                                            | Active Record / driver                  | Database password. Interpolate from `ENV` rather than committing plaintext.                                                                                                                           |
+| `pool`              | Optional                                                                      | `config.default_pool_size` (`RAILS_MAX_THREADS` or `5`, min `1`) | `SchemaShard` & Active Record           | Max concurrent connections per Ruby process in **this** shard pool. Note that read-only (`read_only: true`) and writable (`read_only: false`) calls on the same shard maintain separate pools.        |
+| `checkout_timeout`  | Optional                                                                      | `config.checkout_timeout` (`5` seconds)                          | `SchemaShard` & Active Record           | Seconds a thread waits for a free connection from the shard pool before raising `ActiveRecord::ConnectionTimeoutError`.                                                                               |
+| `reaping_frequency` | Optional                                                                      | `config.reaping_frequency` (`10` seconds)                        | `SchemaShard` & Active Record           | Interval in seconds at which Active Record's `ConnectionPool::Reaper` reclaims dead connections.                                                                                                      |
+| `encoding`          | Optional                                                                      | `'unicode'` (PG), `'utf8mb4'` (MySQL), unset (SQLite)            | `SchemaShard` & Active Record           | Client character encoding passed to Active Record.                                                                                                                                                    |
+| `variables`         | Optional                                                                      | Merged with read-only flag when `read_only: true`                | `SchemaShard` & Active Record           | Session variables set on new connections. On read-only pools, `SchemaShard` merges `default_transaction_read_only: 'on'` (PG) or `transaction_read_only: 1` (MySQL) onto any custom `variables` hash. |
 
 ---
 
@@ -277,7 +277,7 @@ Both Rails 8's default **`trilogy`** driver (`gem 'trilogy'`) and **`mysql2`** (
 # config/shards.yml
 production:
   mysql_replica:
-    adapter: trilogy                      # or: mysql2
+    adapter: trilogy # or: mysql2
     host: <%= ENV.fetch('MYSQL_REPLICA_HOST') %>
     port: <%= ENV.fetch('MYSQL_REPLICA_PORT', 3306) %>
     database: <%= ENV.fetch('MYSQL_REPLICA_DB') %>
@@ -285,7 +285,7 @@ production:
     password: <%= ENV.fetch('MYSQL_REPLICA_PASSWORD') %>
     pool: <%= ENV.fetch('RAILS_MAX_THREADS', 5) %>
     checkout_timeout: 5
-    ssl_mode: verify_identity             # Active Record TrilogyAdapter SSL option
+    ssl_mode: verify_identity # Active Record TrilogyAdapter SSL option
     prepared_statements: false
 ```
 
@@ -376,19 +376,21 @@ If you rotate credentials or edit `config/shards.yml` at runtime, call `SchemaSh
 - **Blank `ENV['...']` URL in production**: If `url: <%= ENV['SHARD01_DATABASE_URL'] %>` evaluates to `nil` and neither `host` nor `database` is set, `ConfigLoader` raises `ArgumentError: Shard '...' must explicitly configure either 'url' or both 'host' and 'database'`.
 - **Unix socket without `host` or `url`**: On PostgreSQL and MySQL, `validate_config!` requires `url` or `host` + `database`. For local Unix sockets, pass the socket directory as `host: /var/run/postgresql` (PostgreSQL) or include `host: localhost` alongside `socket:` (MySQL), or use a `url:`.
 - **Environment or `config_root_key` mismatch**: Raising `Environment '<env>' not found` usually means `config/shards.yml` is missing a block for the current `Rails.env` (for example `staging:`), or wraps environments under a top-level key without matching `config.config_root_key`.
-- **Connection math across processes**: Each Ruby process maintains its own `PoolRegistry` bounded by `max_pools` (including separate `:reading` and `:writing` pools if a shard is called with both `read_only: true` and `read_only: false`).
+- **Connection math across processes**: Total connections to a database from a single shard pool equal `(web + worker processes) × pool` (and up to `max_pools` distinct pools per process when using per-tenant SQLite or many shards, plus separate `:reading` and `:writing` pools if a shard is called with both `read_only: true` and `read_only: false`). Size `pool` and `max_pools` within your database's `max_connections` budget (or place PgBouncer in front of PostgreSQL shards).
 
 > [!IMPORTANT]
-> **Deploy Checklist — Connection Ceiling Formula**
+> **Deploy checklist: connection ceiling**
 >
 > ```text
-> max_shard_connections = (web + worker processes) × max_pools × pool
+> worst-case connections per process = max_pools × pool
+> worst-case total                   = (web + worker processes) × max_pools × pool
 > ```
 >
-> - **Single shard (one mode):** `(web + worker processes) × pool` (or `× 2` if the same shard receives both `read_only: true` and `read_only: false` traffic).
-> - **Hard ceiling across all shards/tenants:** `(web + worker processes) × max_pools × pool` (both read-only and writable pools count toward `max_pools` per process).
->
-> Check this ceiling against your database's `max_connections` budget before raising `pool` or `SCHEMA_SHARD_MAX_POOLS` (or place PgBouncer in front of PostgreSQL shards).
+> - `max_pools` is a hard per-process cap across **all** shards. If every pool is busy and none can be evicted, `SchemaShard::PoolLimitExceededError` is raised instead of opening more.
+> - A shard used with both `read_only: true` and `read_only: false` uses two pools (`:reading` and `:writing`), and both count toward `max_pools`.
+> - The total above is a safe upper bound across all shards. The load on any one database server is the sum of the pools that point at it, plus Rails' own primary pool (`database.yml`) if they share a server. If `pool` differs per shard, use the largest value for the ceiling.
+> - Eviction disconnects the old pool after the new one is created, so leave some headroom below `max_connections`.
+> - Check this number against `max_connections` before raising `pool` or `SCHEMA_SHARD_MAX_POOLS`.
 
 ## Production Notes
 
